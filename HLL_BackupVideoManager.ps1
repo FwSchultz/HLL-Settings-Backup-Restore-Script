@@ -1,198 +1,297 @@
-﻿# === HLL Backup & Video Manager (Videos-Button-Fix + rekursive Suche + Logo) ===
+#requires -Version 5.1
+<#+
+.SYNOPSIS
+  HLL Settings Backup & Video Manager.
+.DESCRIPTION
+  Creates timestamped backups of Hell Let Loose INI settings, restores a selected
+  backup, and disables or restores startup MP4 files without deleting them.
+#>
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$logoPath = "$PSScriptRoot\logo.png"
-$BackupPath = "$env:USERPROFILE\AppData\Local\HLL\Saved\Config\WindowsNoEditor"
-$BackupDir  = "$env:USERPROFILE\HLL_Backup"
+$script:AppName = 'HLL Settings Backup & Video Manager'
+$script:ConfigPath = Join-Path $env:LOCALAPPDATA 'HLL\Saved\Config\WindowsNoEditor'
+$script:BackupRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'HLL-Settings-Backups'
+$script:MovieRelativePath = 'steamapps\common\Hell Let Loose\HLL\Content\Movies'
+$script:LogPath = Join-Path $env:LOCALAPPDATA 'HLL-BackupVideoManager\app.log'
 
-function Create-Backup {
-    if (!(Test-Path -Path $BackupDir)) {
-        New-Item -ItemType Directory -Path $BackupDir | Out-Null
+function Write-AppLog {
+    param([Parameter(Mandatory)][string]$Message)
+    $logDirectory = Split-Path -Parent $script:LogPath
+    if (-not (Test-Path -LiteralPath $logDirectory)) {
+        New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
     }
-    Get-ChildItem -Path $BackupPath -Filter *.ini | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination $BackupDir -Force
-    }
-    [System.Windows.Forms.MessageBox]::Show("Backup erstellt unter: $BackupDir", "Erfolg")
+    "{0:u} {1}" -f (Get-Date), $Message | Add-Content -LiteralPath $script:LogPath -Encoding UTF8
 }
 
-function Restore-Backup {
-    if (Test-Path -Path $BackupDir) {
-        Get-ChildItem -Path $BackupDir -Filter *.ini | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination $BackupPath -Force
+function Show-Info {
+    param([string]$Message, [string]$Title = $script:AppName)
+    [void][System.Windows.Forms.MessageBox]::Show($Message, $Title, 'OK', 'Information')
+}
+
+function Show-ErrorMessage {
+    param([string]$Message, [string]$Title = $script:AppName)
+    [void][System.Windows.Forms.MessageBox]::Show($Message, $Title, 'OK', 'Error')
+}
+
+function Confirm-Action {
+    param([string]$Message, [string]$Title = $script:AppName)
+    $result = [System.Windows.Forms.MessageBox]::Show($Message, $Title, 'YesNo', 'Warning')
+    return $result -eq [System.Windows.Forms.DialogResult]::Yes
+}
+
+function Get-ConfigFiles {
+    if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
+        throw "Der HLL-Konfigurationsordner wurde nicht gefunden:`n$script:ConfigPath"
+    }
+
+    $files = Get-ChildItem -LiteralPath $script:ConfigPath -Filter '*.ini' -File
+    if (-not $files) {
+        throw "Im HLL-Konfigurationsordner wurden keine INI-Dateien gefunden."
+    }
+    return $files
+}
+
+function New-HllBackup {
+    try {
+        $files = Get-ConfigFiles
+        $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+        $destination = Join-Path $script:BackupRoot $timestamp
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+
+        foreach ($file in $files) {
+            Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
         }
-        [System.Windows.Forms.MessageBox]::Show("Backup wurde wiederhergestellt.", "Erfolg")
-    } else {
-        [System.Windows.Forms.MessageBox]::Show("Kein Backup gefunden!", "Fehler")
+
+        $manifest = [ordered]@{
+            created_at = (Get-Date).ToString('o')
+            source = $script:ConfigPath
+            files = @($files.Name)
+        }
+        $manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $destination 'backup-manifest.json') -Encoding UTF8
+
+        Write-AppLog "Backup erstellt: $destination"
+        Show-Info "Backup erfolgreich erstellt:`n$destination"
+    }
+    catch {
+        Write-AppLog "Backup fehlgeschlagen: $($_.Exception.Message)"
+        Show-ErrorMessage $_.Exception.Message
     }
 }
 
-function Find-HLLPath-Quick($rootPath) {
-    $target = "steamapps\common\Hell Let Loose\HLL\Content\Movies"
-    $maxDepth = 4
+function Select-BackupFolder {
+    if (-not (Test-Path -LiteralPath $script:BackupRoot)) {
+        throw "Es wurde noch kein Backup-Ordner gefunden:`n$script:BackupRoot"
+    }
 
-    function Search-Recursive($base, $depth) {
-        if ($depth -gt $maxDepth) { return $null }
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Wähle das HLL-Backup aus, das wiederhergestellt werden soll.'
+    $dialog.SelectedPath = $script:BackupRoot
+    $dialog.ShowNewFolderButton = $false
+
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        return $dialog.SelectedPath
+    }
+    return $null
+}
+
+function Restore-HllBackup {
+    try {
+        $selected = Select-BackupFolder
+        if (-not $selected) { return }
+
+        $files = Get-ChildItem -LiteralPath $selected -Filter '*.ini' -File
+        if (-not $files) {
+            throw 'Der ausgewählte Ordner enthält keine INI-Dateien.'
+        }
+
+        if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
+            New-Item -ItemType Directory -Path $script:ConfigPath -Force | Out-Null
+        }
+
+        if (-not (Confirm-Action "Die aktuellen HLL-Einstellungen werden überschrieben.`n`nBackup:`n$selected`n`nFortfahren?")) {
+            return
+        }
+
+        foreach ($file in $files) {
+            Copy-Item -LiteralPath $file.FullName -Destination $script:ConfigPath -Force
+        }
+
+        Write-AppLog "Backup wiederhergestellt: $selected"
+        Show-Info 'Das Backup wurde erfolgreich wiederhergestellt.'
+    }
+    catch {
+        Write-AppLog "Wiederherstellung fehlgeschlagen: $($_.Exception.Message)"
+        Show-ErrorMessage $_.Exception.Message
+    }
+}
+
+function Find-HllMovieDirectories {
+    $results = New-Object System.Collections.Generic.List[string]
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        if (-not $drive.IsReady -or $drive.DriveType -notin @('Fixed', 'Removable')) { continue }
+
+        $direct = Join-Path $drive.RootDirectory.FullName $script:MovieRelativePath
+        if (Test-Path -LiteralPath $direct) {
+            $results.Add($direct)
+        }
 
         try {
-            $subdirs = Get-ChildItem -Path $base -Directory -ErrorAction Stop
-        } catch {
-            return $null
-        }
-
-        foreach ($dir in $subdirs) {
-            $testPath = Join-Path $dir.FullName $target
-            if (Test-Path $testPath) {
-                return $testPath
+            Get-ChildItem -LiteralPath $drive.RootDirectory.FullName -Directory -ErrorAction Stop | ForEach-Object {
+                $candidate = Join-Path $_.FullName $script:MovieRelativePath
+                if (Test-Path -LiteralPath $candidate) {
+                    $results.Add($candidate)
+                }
             }
-
-            $found = Search-Recursive -base $dir.FullName -depth ($depth + 1)
-            if ($found) { return $found }
         }
-
-        return $null
+        catch {
+            Write-AppLog "Laufwerk konnte nicht vollständig durchsucht werden: $($drive.Name)"
+        }
     }
-
-    return Search-Recursive -base $rootPath -depth 0
+    return $results | Select-Object -Unique
 }
 
-function Try-RenameVideos($basePath) {
-    $videoPath = Find-HLLPath-Quick $basePath
-    if (-not $videoPath -or -not (Test-Path $videoPath)) {
-        [System.Windows.Forms.MessageBox]::Show("Kein gültiger HLL-Pfad gefunden unter: $basePath", "Fehler")
-        return
-    }
+function Select-MovieDirectory {
+    $found = @(Find-HllMovieDirectories)
+    if ($found.Count -eq 1) { return $found[0] }
 
-    $count = 1
-    Get-ChildItem -Path $videoPath -Filter *.mp4 | ForEach-Object {
-        Rename-Item -Path $_.FullName -NewName ("video_{0}.mp4" -f $count)
-        $count++
-    }
-    [System.Windows.Forms.MessageBox]::Show("Videos wurden erfolgreich umbenannt.", "Erfolg")
-}
-
-function Try-RenameVideosFromManualFolder {
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = "Wähle den Ordner aus, der 'steamapps\\common\\Hell Let Loose\\HLL\\Content\\Movies' enthält"
+    $dialog.Description = 'Wähle den Ordner Hell Let Loose\HLL\Content\Movies aus.'
     $dialog.ShowNewFolderButton = $false
-    $result = $dialog.ShowDialog()
-
-    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-        $selectedPath = $dialog.SelectedPath
-        $expectedPath = Join-Path $selectedPath "steamapps\common\Hell Let Loose\HLL\Content\Movies"
-        if (Test-Path $expectedPath) {
-            $count = 1
-            Get-ChildItem -Path $expectedPath -Filter *.mp4 | ForEach-Object {
-                Rename-Item -Path $_.FullName -NewName ("video_{0}.mp4" -f $count)
-                $count++
-            }
-            [System.Windows.Forms.MessageBox]::Show("Videos wurden erfolgreich umbenannt.", "Erfolg")
-        } else {
-            [System.Windows.Forms.MessageBox]::Show("Pfad nicht gefunden: $expectedPath", "Fehler")
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $selected = $dialog.SelectedPath
+        if ((Split-Path -Leaf $selected) -ne 'Movies') {
+            $candidate = Join-Path $selected $script:MovieRelativePath
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
         }
+        return $selected
+    }
+    return $null
+}
+
+function Disable-HllMovies {
+    try {
+        $movieDirectory = Select-MovieDirectory
+        if (-not $movieDirectory) { return }
+        if (-not (Test-Path -LiteralPath $movieDirectory)) { throw 'Der ausgewählte Movies-Ordner existiert nicht.' }
+
+        $movies = Get-ChildItem -LiteralPath $movieDirectory -Filter '*.mp4' -File
+        if (-not $movies) {
+            Show-Info 'Es wurden keine aktiven MP4-Introdateien gefunden.'
+            return
+        }
+
+        if (-not (Confirm-Action "$($movies.Count) MP4-Datei(en) werden durch die Endung .disabled deaktiviert. Es werden keine Dateien gelöscht.`n`nFortfahren?")) { return }
+
+        foreach ($movie in $movies) {
+            $target = "$($movie.FullName).disabled"
+            if (Test-Path -LiteralPath $target) {
+                throw "Zieldatei existiert bereits:`n$target"
+            }
+            Rename-Item -LiteralPath $movie.FullName -NewName ($movie.Name + '.disabled')
+        }
+
+        Write-AppLog "Intro-Videos deaktiviert: $movieDirectory"
+        Show-Info "$($movies.Count) Introdatei(en) wurden deaktiviert."
+    }
+    catch {
+        Write-AppLog "Video-Deaktivierung fehlgeschlagen: $($_.Exception.Message)"
+        Show-ErrorMessage $_.Exception.Message
     }
 }
 
-# GUI mit Logo + Buttons
+function Restore-HllMovies {
+    try {
+        $movieDirectory = Select-MovieDirectory
+        if (-not $movieDirectory) { return }
+        if (-not (Test-Path -LiteralPath $movieDirectory)) { throw 'Der ausgewählte Movies-Ordner existiert nicht.' }
+
+        $disabled = Get-ChildItem -LiteralPath $movieDirectory -Filter '*.mp4.disabled' -File
+        if (-not $disabled) {
+            Show-Info 'Es wurden keine deaktivierten Introdateien gefunden.'
+            return
+        }
+
+        foreach ($file in $disabled) {
+            $originalName = $file.Name -replace '\.disabled$', ''
+            $target = Join-Path $movieDirectory $originalName
+            if (Test-Path -LiteralPath $target) {
+                throw "Die Originaldatei existiert bereits:`n$target"
+            }
+            Rename-Item -LiteralPath $file.FullName -NewName $originalName
+        }
+
+        Write-AppLog "Intro-Videos wiederhergestellt: $movieDirectory"
+        Show-Info "$($disabled.Count) Introdatei(en) wurden wiederhergestellt."
+    }
+    catch {
+        Write-AppLog "Video-Wiederherstellung fehlgeschlagen: $($_.Exception.Message)"
+        Show-ErrorMessage $_.Exception.Message
+    }
+}
+
+function Open-BackupFolder {
+    if (-not (Test-Path -LiteralPath $script:BackupRoot)) {
+        New-Item -ItemType Directory -Path $script:BackupRoot -Force | Out-Null
+    }
+    Start-Process explorer.exe $script:BackupRoot
+}
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "HLL Backup & Video Manager v2.0"
-$form.Size = New-Object System.Drawing.Size(460, 360)
-$form.StartPosition = "CenterScreen"
-# $form.Topmost = $true
+$form.Text = "$script:AppName v3.0"
+$form.Size = New-Object System.Drawing.Size(560, 400)
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
 
-
-# Label
-$label = New-Object System.Windows.Forms.Label
-$label.Text = "Wähle eine Option aus:"
-$label.Location = New-Object System.Drawing.Point(120, 20)
-$label.Size = New-Object System.Drawing.Size(300, 30)
-$form.Controls.Add($label)
-
-# Buttons
-$btnBackup = New-Object System.Windows.Forms.Button
-$btnBackup.Text = "Backup erstellen"
-$btnBackup.Location = New-Object System.Drawing.Point(70, 60)
-$btnBackup.Size = New-Object System.Drawing.Size(150, 30)
-$btnBackup.Add_Click({ Create-Backup })
-
-$btnRestore = New-Object System.Windows.Forms.Button
-$btnRestore.Text = "Backup wiederherstellen"
-$btnRestore.Location = New-Object System.Drawing.Point(240, 60)
-$btnRestore.Size = New-Object System.Drawing.Size(150, 30)
-$btnRestore.Add_Click({ Restore-Backup })
-
-$btnRename = New-Object System.Windows.Forms.Button
-$btnRename.Text = "Videos umbenennen"
-$btnRename.Location = New-Object System.Drawing.Point(70, 100)
-$btnRename.Size = New-Object System.Drawing.Size(150, 30)
-$btnRename.Add_Click({ Show-DriveSelection })
-
-$btnExit = New-Object System.Windows.Forms.Button
-$btnExit.Text = "Beenden"
-$btnExit.Location = New-Object System.Drawing.Point(240, 100)
-$btnExit.Size = New-Object System.Drawing.Size(150, 30)
-$btnExit.Add_Click({ $form.Close() })
-
-$form.Controls.AddRange(@($btnBackup, $btnRestore, $btnRename, $btnExit))
-# Branding Label
-$lblFooter = New-Object System.Windows.Forms.Label
-$lblFooter.Text = "Ein Community-Tool von Fw.Schultz"
-$lblFooter.TextAlign = "MiddleCenter"
-$lblFooter.Location = New-Object System.Drawing.Point(80, 150)
-$lblFooter.Size = New-Object System.Drawing.Size(300, 20)
-$form.Controls.Add($lblFooter)
-
-# Support-Link
-$lblLink = New-Object System.Windows.Forms.Label
-$lblLink.Text = "Discord-Support: @Fw.Schultz"
-$lblLink.TextAlign = "MiddleCenter"
-$lblLink.ForeColor = [System.Drawing.Color]::Blue
-$lblLink.Location = New-Object System.Drawing.Point(140, 170)
-$lblLink.Size = New-Object System.Drawing.Size(200, 20)
-$lblLink.Cursor = 'Hand'
-$lblLink.Add_Click({
-    Start-Process "https://discord.com/users/275297833970565121"
-})
-$form.Controls.Add($lblLink)
-
-function Show-DriveSelection {
-    $subform = New-Object System.Windows.Forms.Form
-    $subform.Text = "Laufwerk auswählen oder Ordner manuell wählen"
-    $subform.Size = New-Object System.Drawing.Size(420, 460)
-    $subform.StartPosition = "CenterScreen"
-
-    $hintLabel = New-Object System.Windows.Forms.Label
-    $hintLabel.Text = "Bitte gib den Laufwerksbuchstaben an, wo du HLL installiert hast!"
-    $hintLabel.Location = New-Object System.Drawing.Point(20, 20)
-    $hintLabel.Size = New-Object System.Drawing.Size(380, 30)
-    $subform.Controls.Add($hintLabel)
-
-    $drives = @("C:\", "D:\", "E:\", "F:\")
-    $y = 60
-    foreach ($d in $drives) {
-        $btn = New-Object System.Windows.Forms.Button
-        $btn.Text = "$d durchsuchen nach HLL-Movies"
-        $btn.Location = New-Object System.Drawing.Point(60, $y)
-        $btn.Size = New-Object System.Drawing.Size(280, 30)
-        $btn.Add_Click([scriptblock]::Create("Try-RenameVideos -basePath '$d'; `$subform.Close()"))
-        $subform.Controls.Add($btn)
-        $y += 40
-    }
-
-    $btnCustom = New-Object System.Windows.Forms.Button
-    $btnCustom.Text = "Ordner manuell auswählen"
-    $customY = $y + 10
-    $btnCustom.Location = New-Object System.Drawing.Point(60, $customY)
-    $btnCustom.Size = New-Object System.Drawing.Size(280, 30)
-    $btnCustom.Add_Click({
-        Try-RenameVideosFromManualFolder
-        $subform.Close()
-    })
-    $subform.Controls.Add($btnCustom)
-
-    $subform.ShowDialog()
+$iconPath = Join-Path $PSScriptRoot 'logo.ico'
+if (Test-Path -LiteralPath $iconPath) {
+    try { $form.Icon = New-Object System.Drawing.Icon($iconPath) } catch { Write-AppLog 'Logo konnte nicht geladen werden.' }
 }
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'Hell Let Loose – Einstellungen & Intro-Videos'
+$title.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+$title.Location = New-Object System.Drawing.Point(40, 25)
+$title.Size = New-Object System.Drawing.Size(480, 35)
+$title.TextAlign = 'MiddleCenter'
+$form.Controls.Add($title)
+
+$description = New-Object System.Windows.Forms.Label
+$description.Text = 'Erstelle datierte Backups, stelle ein ausgewähltes Backup wieder her oder deaktiviere die HLL-Introdateien reversibel.'
+$description.Location = New-Object System.Drawing.Point(40, 65)
+$description.Size = New-Object System.Drawing.Size(480, 45)
+$description.TextAlign = 'MiddleCenter'
+$form.Controls.Add($description)
+
+$buttons = @(
+    @{ Text = 'Backup erstellen'; X = 55; Y = 125; Action = { New-HllBackup } },
+    @{ Text = 'Backup wiederherstellen'; X = 285; Y = 125; Action = { Restore-HllBackup } },
+    @{ Text = 'Intro-Videos deaktivieren'; X = 55; Y = 175; Action = { Disable-HllMovies } },
+    @{ Text = 'Intro-Videos wiederherstellen'; X = 285; Y = 175; Action = { Restore-HllMovies } },
+    @{ Text = 'Backup-Ordner öffnen'; X = 55; Y = 225; Action = { Open-BackupFolder } },
+    @{ Text = 'Beenden'; X = 285; Y = 225; Action = { $form.Close() } }
+)
+
+foreach ($definition in $buttons) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $definition.Text
+    $button.Location = New-Object System.Drawing.Point($definition.X, $definition.Y)
+    $button.Size = New-Object System.Drawing.Size(220, 36)
+    $button.Add_Click($definition.Action)
+    $form.Controls.Add($button)
+}
+
+$footer = New-Object System.Windows.Forms.LinkLabel
+$footer.Text = 'Fw.Schultz · fwschultz.de'
+$footer.Location = New-Object System.Drawing.Point(160, 300)
+$footer.Size = New-Object System.Drawing.Size(240, 30)
+$footer.TextAlign = 'MiddleCenter'
+$footer.Add_LinkClicked({ Start-Process 'https://fwschultz.de' })
+$form.Controls.Add($footer)
 
 [void]$form.ShowDialog()

@@ -1,21 +1,17 @@
-# 🔒 Umgebungsvariablen
+# Build output and local releases
+build/
+dist/
+release/
+*.exe
+*.msi
 
-# 🗃 SQLite-Datenbank
+# Local test files and logs
+*.log
+*.bak
+*.tmp
 
-# 🔍 Log-Dateien
-
-# 🔒 Backup-Dateien
-.Backup/
-
-# 🔥 Python Cache & Build Files
-
-# 📦 Virtuelle Umgebungen
-
-# 🗑 Paket- und Abhängigkeitsverwaltung
-
-# 📄 Exportierte VIP-Listen
-
-# 🖼 IDE- und Editor-Spezifische Dateien
-
-# 📜 Sonstige generierte oder temporäre Dateien
-baue exe.bat
+# Editors / Windows
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
